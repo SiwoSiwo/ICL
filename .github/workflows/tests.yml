@@ -1,0 +1,60 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # pyproject.toml pins only lower bounds (torch>=2.0.0,
+        # transformers>=4.35.0, ...), so a fresh install resolves whatever is
+        # newest at install time; current torch/transformers need Python>=3.10.
+        python-version: ["3.10", "3.11"]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package with dev extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Lint (ruff) and formatting check (black)
+        run: |
+          ruff check src tests experiments
+          black --check src tests experiments
+
+      - name: Run installation verification
+        run: python tests/verify_setup.py
+
+      # verify_setup.py above is a standalone diagnostic script (no test_*
+      # functions), so it's invoked directly rather than via pytest.
+      #
+      # No OPENAI_API_KEY, network access to the HF Hub, or GPU is required:
+      # tests/conftest.py mocks the sentence-transformers embedding model,
+      # the LM scorer, and the SST-5/AG News/CSQA dataset downloads.
+      - name: Run test suite
+        run: pytest -v
+
+      # The smoke benchmark exercises the full runner (all 8 selection
+      # methods, aggregation) with the dummy model. It needs the SST-5
+      # dataset and the MiniLM embedding model from the HuggingFace Hub, so
+      # it is allowed to fail without failing the build when the Hub is
+      # unreachable; the same pipeline is covered offline by
+      # tests/test_benchmark.py.
+      - name: Smoke benchmark (dummy model)
+        continue-on-error: true
+        run: |
+          python experiments/run_benchmark.py --benchmark smoke --output-dir results/raw/ci
+          python experiments/aggregate_results.py --raw-dir results/raw/ci --output-dir results/processed/ci
