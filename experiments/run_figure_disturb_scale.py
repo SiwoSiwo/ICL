@@ -114,7 +114,9 @@ class MiniLMEmbedder:
     sentence-transformers/transformers v5 compatibility break.
     """
 
-    def __init__(self, model_name="all-MiniLM-L6-v2", device=None, batch_size=64):
+    def __init__(self, model_name="sentence-transformers/all-MiniLM-L6-v2", device=None, batch_size=64):
+        if "/" not in model_name:
+            model_name = f"sentence-transformers/{model_name}"
         self.model_name = model_name
         self.batch_size = batch_size
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -298,7 +300,7 @@ def parse_args(argv):
     p.add_argument("--shots", nargs="+", type=int, default=list(DEFAULT_SHOTS))
     p.add_argument("--torch-dtype", default="bfloat16")
     p.add_argument("--scoring-batch-size", type=int, default=1)
-    p.add_argument("--embedding-model", default="all-MiniLM-L6-v2")
+    p.add_argument("--embedding-model", default="sentence-transformers/all-MiniLM-L6-v2")
     p.add_argument("--output-dir", default="results/raw")
     p.add_argument("--log-file")
     return p.parse_args(argv)
