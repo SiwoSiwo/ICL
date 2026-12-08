@@ -25,6 +25,10 @@ class HFCausalModel(BaseModel):
         max_length: context window used for left-truncation when scoring.
         use_chat_template: wrap prompts with the tokenizer's chat template
             (for instruction-tuned checkpoints) before generation.
+        scoring_batch_size: batch size used by the internal :class:`LMScorer`
+            when scoring label choices. Lower it if the per-batch logits
+            (``batch x seq_len x vocab``) exceed GPU memory. It does not
+            change the per-example scores, only the memory footprint.
         **model_kwargs: forwarded to ``from_pretrained``.
     """
 
@@ -37,6 +41,7 @@ class HFCausalModel(BaseModel):
         torch_dtype: torch.dtype | str | None = None,
         max_length: int | None = None,
         use_chat_template: bool = False,
+        scoring_batch_size: int = 8,
         **model_kwargs: Any,
     ):
         super().__init__(model_name)
@@ -61,7 +66,11 @@ class HFCausalModel(BaseModel):
             or getattr(cfg, "max_position_embeddings", 2048)
         )
         self.scorer = LMScorer(
-            self.model, self.tokenizer, device=self.device, max_length=self.max_length
+            self.model,
+            self.tokenizer,
+            device=self.device,
+            max_length=self.max_length,
+            batch_size=scoring_batch_size,
         )
 
     # ------------------------------------------------------------------ #
