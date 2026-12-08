@@ -45,6 +45,8 @@ from src.models.hf import HFCausalModel
 from src.prompting import PromptBuilder
 from src.utils import set_seed, setup_logger
 
+log = logging.getLogger("icl.figure_disturb_scale")
+
 DEFAULT_SHOTS = (0, 1, 5, 10, 50, 100)
 METRICS = (
     "predicted_label",
@@ -115,40 +117,28 @@ class MiniLMEmbedder:
     """
 
     def __init__(self, model_name="sentence-transformers/all-MiniLM-L6-v2", device=None, batch_size=64):
-        import os
-        if "/" not in model_name:
+        model_name = str(model_name)
+        local_path = Path(model_name).expanduser()
+        local_files_only = local_path.is_dir()
+        if local_files_only:
+            # Resolve local directories before handling sentence-transformers aliases.
+            model_name = str(local_path.resolve())
+        elif local_path.is_absolute() or model_name.startswith(("./", "../", "~", ".\\", "..\\")):
+            raise FileNotFoundError(f"Embedding model directory does not exist: {local_path}")
+        elif "/" not in model_name:
             model_name = f"sentence-transformers/{model_name}"
         self.model_name = model_name
         self.batch_size = batch_size
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self._use_fallback = False
-        
-        # Auto-detect local paths
-        local_files_only = os.path.isdir(model_name)
-        
-        try:
-            self.tokenizer = AutoTokenizer.from_pretrained(model_name, local_files_only=local_files_only)
-            self.model = AutoModel.from_pretrained(model_name, local_files_only=local_files_only).to(self.device)
-            self.model.eval()
-        except Exception as e:
-            if local_files_only:
-                raise
-            import warnings
-            warnings.warn(f"Failed to load {model_name} from network: {e}. Using random embedding fallback (384-dim) for prototyping.")
-            self._use_fallback = True
-            self.tokenizer = None
-            self.model = None
-            self._embedding_dim = 384  # MiniLM dim
-        
+
+        log.info("loading embedding model %s (local_files_only=%s)", model_name, local_files_only)
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name, local_files_only=local_files_only)
+        self.model = AutoModel.from_pretrained(model_name, local_files_only=local_files_only).to(self.device)
+        self.model.eval()
         self._cache: dict[str, np.ndarray] = {}
 
     @torch.inference_mode()
     def _encode_batch(self, texts: list[str]) -> np.ndarray:
-        if self._use_fallback:
-            # Deterministic random embeddings for testing (seeded by text hash)
-            rng = np.random.RandomState(hash(tuple(texts)) % (2**31))
-            return rng.randn(len(texts), self._embedding_dim).astype(np.float32)
-        
         enc = self.tokenizer(
             texts,
             padding=True,
@@ -322,7 +312,10 @@ def parse_args(argv):
     p.add_argument("--shots", nargs="+", type=int, default=list(DEFAULT_SHOTS))
     p.add_argument("--torch-dtype", default="bfloat16")
     p.add_argument("--scoring-batch-size", type=int, default=1)
-    p.add_argument("--embedding-model", default="sentence-transformers/all-MiniLM-L6-v2")
+    p.add_argument(
+        "--embedding-model", default="sentence-transformers/all-MiniLM-L6-v2",
+        help="Hugging Face model ID or local model directory (e.g. ./minilm-local)",
+    )
     p.add_argument("--output-dir", default="results/raw")
     p.add_argument("--log-file")
     return p.parse_args(argv)
@@ -331,7 +324,6 @@ def parse_args(argv):
 def main(argv=None) -> int:
     args = parse_args(argv)
     setup_logger("icl", log_file=args.log_file)
-    log = logging.getLogger("icl.figure_disturb_scale")
     try:
         from dotenv import load_dotenv
 
@@ -340,6 +332,8 @@ def main(argv=None) -> int:
         pass
     set_seed(args.seed)
 
+    # Validate the embedding files before loading the much larger causal LM.
+    embedder = MiniLMEmbedder(args.embedding_model)
     log.info("loading model %s (torch_dtype=%s, scoring_batch_size=%d)",
              args.model, args.torch_dtype, args.scoring_batch_size)
     model = HFCausalModel(
@@ -347,7 +341,6 @@ def main(argv=None) -> int:
         torch_dtype=args.torch_dtype,
         scoring_batch_size=args.scoring_batch_size,
     )
-    embedder = MiniLMEmbedder(args.embedding_model)
 
     for dataset in args.datasets:
         log.info("=== dataset %s ===", dataset)

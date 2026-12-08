@@ -82,6 +82,8 @@ cache/
 .huggingface/
 transformers_cache/
 sentence_transformers/
+# Local MiniLM clone used by the scaling experiment
+minilm-local/
 
 # Results & Outputs
 results/raw/*
