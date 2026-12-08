@@ -37,11 +37,13 @@ import logging
 from pathlib import Path
 
 import numpy as np
+import torch
+from transformers import AutoModel, AutoTokenizer
 
 from src.datasets import get_task, load_split
 from src.models.hf import HFCausalModel
 from src.prompting import PromptBuilder
-from src.utils import Embedder, set_seed, setup_logger
+from src.utils import set_seed, setup_logger
 
 DEFAULT_SHOTS = (0, 1, 5, 10, 50, 100)
 METRICS = (
@@ -99,6 +101,58 @@ def fmt_cell(value) -> str:
     if isinstance(value, float):
         return f"{value:.4f}"
     return value
+
+
+class MiniLMEmbedder:
+    """
+    Drop-in mean-pooling embedder backed directly by ``transformers``.
+
+    Replaces ``sentence_transformers.SentenceTransformer`` for the
+    ``all-MiniLM-L6-v2`` checkpoint: mean-pool the token embeddings (masked
+    by the attention mask) and L2-normalise. This matches what
+    sentence-transformers does for this model but avoids the
+    sentence-transformers/transformers v5 compatibility break.
+    """
+
+    def __init__(self, model_name="all-MiniLM-L6-v2", device=None, batch_size=64):
+        self.model_name = model_name
+        self.batch_size = batch_size
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+        self.model = AutoModel.from_pretrained(model_name).to(self.device)
+        self.model.eval()
+        self._cache: dict[str, np.ndarray] = {}
+
+    @torch.inference_mode()
+    def _encode_batch(self, texts: list[str]) -> np.ndarray:
+        enc = self.tokenizer(
+            texts,
+            padding=True,
+            truncation=True,
+            max_length=256,
+            return_tensors="pt",
+        )
+        enc = {k: v.to(self.device) for k, v in enc.items()}
+        out = self.model(**enc)
+        token_emb = out.last_hidden_state
+        mask = enc["attention_mask"].unsqueeze(-1).float()
+        pooled = (token_emb * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
+        pooled = torch.nn.functional.normalize(pooled, p=2, dim=1)
+        return pooled.cpu().numpy().astype(np.float32)
+
+    def encode(self, texts):
+        single = isinstance(texts, str)
+        items = [texts] if single else list(texts)
+        missing = [t for t in items if t not in self._cache]
+        if missing:
+            unique = list(dict.fromkeys(missing))
+            for start in range(0, len(unique), self.batch_size):
+                chunk = unique[start : start + self.batch_size]
+                vecs = self._encode_batch(chunk)
+                for t, v in zip(chunk, vecs):
+                    self._cache[t] = v
+        out = np.stack([self._cache[t] for t in items])
+        return out[0] if single else out
 
 
 # ---------------------------------------------------------------------- #
@@ -269,7 +323,7 @@ def main(argv=None) -> int:
         torch_dtype=args.torch_dtype,
         scoring_batch_size=args.scoring_batch_size,
     )
-    embedder = Embedder(args.embedding_model)
+    embedder = MiniLMEmbedder(args.embedding_model)
 
     for dataset in args.datasets:
         log.info("=== dataset %s ===", dataset)
