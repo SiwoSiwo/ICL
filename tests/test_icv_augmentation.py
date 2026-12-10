@@ -1,5 +1,6 @@
 """Offline tests: real tiny Llama forwards, hooks, extraction, and run artifacts."""
 
+import csv
 import json
 import os
 import subprocess
@@ -21,6 +22,7 @@ from transformers import (
 )
 
 from experiments import run_icv_augmentation as runner
+from experiments import run_icv_paired_generation as paired
 from src.augmentation import icv
 from src.augmentation.seed_selection import prepare_candidates, select_topk_cone
 from src.datasets import get_task
@@ -523,6 +525,228 @@ def test_clean_process_local_checkpoints_chat_bfloat16(tiny_llama, tmp_path, dat
     assert combined["config"]["torch_dtype"] == "bfloat16"
     assert (output / "vectors.pt").is_file()
     assert (output / "extraction_pairs.json").is_file()
+
+
+@pytest.fixture
+def five_seed_file(tmp_path):
+    path = tmp_path / "five_seeds.json"
+    path.write_text(
+        json.dumps(
+            {
+                "examples": [
+                    {"text": "good film one", "label": "positive"},
+                    {"text": "good film two", "label": "positive"},
+                    {"text": "bad film three", "label": "neutral"},
+                    {"text": "good film four", "label": "positive"},
+                    {"text": "good film five", "label": "very positive"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def read_csv(path):
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+@pytest.mark.parametrize("reject_intervention", [False, True])
+def test_paired_fixed_budget_rng_and_reports(
+    tiny_llama, five_seed_file, tmp_path, monkeypatch, reject_intervention
+):
+    model = setup_main(monkeypatch, tiny_llama)
+    output = tmp_path / "paired"
+    loads, extractions, samples = [], [], []
+    original_load, original_extract = runner.load_causal_model, paired.extract_vectors
+
+    def track_load(args):
+        loads.append(1)
+        return original_load(args)
+
+    def track_extract(*a, **kw):
+        extractions.append(1)
+        return original_extract(*a, **kw)
+
+    def generate(*a, **kw):
+        draw = torch.rand(1).item()
+        active = bool(model.model.layers[0].mlp._forward_hooks)
+        samples.append((a[2], draw, active))
+        # One rejection in each intervention, deliberately not in the control.
+        if reject_intervention and active and len(samples) % 5 == 1:
+            return "unfinished repetitive text", True
+        return f"new input {draw}", False
+
+    monkeypatch.setattr(runner, "load_causal_model", track_load)
+    monkeypatch.setattr(paired, "extract_vectors", track_extract)
+    monkeypatch.setattr(runner, "generate_text", generate)
+    args = run_args(five_seed_file, output) + [
+        "--target-shots",
+        "10",
+        "--generation-seeds",
+        "42",
+        "43",
+        "--alphas",
+        "0",
+        "0.01",
+    ]
+    assert paired.main(args) == (2 if reject_intervention else 0)
+    assert len(loads) == len(extractions) == 1
+    assert len(samples) == 20
+    for offset in (0, 10):
+        assert [x[:2] for x in samples[offset : offset + 5]] == [
+            x[:2] for x in samples[offset + 5 : offset + 10]
+        ]
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["execution_complete"] and manifest["completed_runs"] == 4
+    assert manifest["all_pools_complete"] == (not reject_intervention)
+    assert manifest["error"] is None
+    summaries = read_csv(output / "summary.csv")
+    assert [row["accepted"] for row in summaries] == (
+        ["5", "4", "5", "4"] if reject_intervention else ["5"] * 4
+    )
+    assert all(row["attempts"] == "5" and row["budget_complete"] == "True" for row in summaries)
+    assert all(
+        float(row["delta_truncation_rate"]) == (0.2 if reject_intervention else 0)
+        for row in read_csv(output / "paired_deltas.csv")
+    )
+    assert all(
+        float(row["delta_acceptance_rate"]) == pytest.approx(-0.2 if reject_intervention else 0)
+        for row in read_csv(output / "paired_deltas.csv")
+    )
+    assert len(read_csv(output / "aggregate.csv")) == 2
+    blind, key = read_csv(output / "review_blind.csv"), read_csv(output / "review_key.csv")
+    assert len(blind) == len(key) == 20  # Includes rejected trials.
+    assert all("alpha" not in row and not row["label_matches_0_1_u"] for row in blind)
+    assert {row["review_id"] for row in blind} == {row["review_id"] for row in key}
+    assert len({row["review_id"] for row in blind}) == 20
+    for seed in (42, 43):
+        traces = []
+        for condition in (0, 1):
+            path = output / f"seed_{seed}_condition_{condition}" / "attempts.jsonl"
+            traces.append(
+                [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            )
+        for a, b in zip(*traces):
+            assert a["prompt"] == b["prompt"]
+            assert a["sampling_seed"] == b["sampling_seed"]
+    assert all(not layer.mlp._forward_hooks for layer in model.model.layers)
+    with pytest.raises(ValueError, match="new/empty"):
+        paired.main(args)
+    assert len(loads) == 1
+
+
+def test_paired_query_exclusion_from_snapshot(tiny_llama, five_seed_file, tmp_path, monkeypatch):
+    setup_main(monkeypatch, tiny_llama)
+    payload = json.loads(five_seed_file.read_text(encoding="utf-8"))
+    payload["query"] = "held out input"
+    five_seed_file.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(runner, "generate_text", lambda *a, **kw: ("held out input", False))
+    output = tmp_path / "paired_exclusions"
+    assert (
+        paired.main(
+            run_args(five_seed_file, output) + ["--target-shots", "6", "--generation-seeds", "42"]
+        )
+        == 2
+    )
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["selection_query_excluded"] and manifest["excluded_text_count"] == 1
+    assert all(row["duplicate_or_excluded"] == "1" for row in read_csv(output / "summary.csv"))
+
+
+def test_paired_exception_preserves_manifest(tiny_llama, five_seed_file, tmp_path, monkeypatch):
+    model = setup_main(monkeypatch, tiny_llama)
+    output = tmp_path / "failed_paired"
+
+    def fail(*a, **kw):
+        raise RuntimeError("paired generation failure")
+
+    monkeypatch.setattr(runner, "generate_text", fail)
+    with pytest.raises(RuntimeError, match="paired generation failure"):
+        paired.main(
+            run_args(five_seed_file, output) + ["--target-shots", "6", "--generation-seeds", "42"]
+        )
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert not manifest["execution_complete"] and "paired generation failure" in manifest["error"]
+    partial = json.loads(
+        (output / "seed_42_condition_0" / "combined.json").read_text(encoding="utf-8")
+    )
+    assert not partial["budget_complete"] and not partial["complete"]
+    assert all(not layer.mlp._forward_hooks for layer in model.model.layers)
+
+
+def test_paired_cli_real_local_checkpoint(tiny_llama, five_seed_file, tmp_path):
+    model, tokenizer = tiny_llama
+    model.generation_config.forced_eos_token_id = tokenizer.eos_token_id
+    checkpoint = tmp_path / "paired_local_llama"
+    model.save_pretrained(checkpoint)
+    tokenizer.save_pretrained(checkpoint)
+    output = tmp_path / "paired_real"
+    process = subprocess.run(
+        [sys.executable, "-m", "experiments.run_icv_paired_generation"]
+        + run_args(five_seed_file, output)
+        + [
+            "--model",
+            str(checkpoint),
+            "--target-shots",
+            "6",
+            "--generation-seeds",
+            "42",
+            "43",
+            "--max-new-tokens",
+            "2",
+        ],
+        cwd=Path(runner.__file__).resolve().parents[1],
+        env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    assert process.returncode in (0, 2), process.stdout + process.stderr
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["execution_complete"] and manifest["completed_runs"] == 4
+    assert len(read_csv(output / "review_blind.csv")) == 4
+    assert (output / "vectors.pt").is_file()
+    assert all(row["attempts"] == "1" for row in read_csv(output / "summary.csv"))
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--generation-seeds", "42", "42"],
+        ["--generation-seeds", "-1"],
+        ["--alphas", "0.01", "0.1"],
+        ["--alphas", "0", "nan"],
+        ["--alphas", "0", "0"],
+        ["--max-new-tokens", "0"],
+    ],
+)
+def test_paired_invalid_args(flags):
+    with pytest.raises(SystemExit):
+        paired.parse_args(
+            ["--dataset", "sst5", "--seed-examples", "x", "--output-dir", "y"] + flags
+        )
+
+
+def test_fixed_plan_and_repetition_proxy(five_seed_file):
+    task = get_task("sst5")
+    examples = icv.load_examples(five_seed_file, task.label_names)
+    plan = paired.trial_plan(task, examples, 42, 5)
+    assert plan == paired.trial_plan(task, examples, 42, 5)
+    assert plan != paired.trial_plan(task, examples, 43, 5)
+    assert [row["label"] for row in plan] == [
+        "neutral",
+        "positive",
+        "very positive",
+        "neutral",
+        "positive",
+    ]
+    assert [row["reference_attempt"] for row in plan] == [0, 0, 0, 1, 1]
+    assert paired.repeated_trigram_fraction("a b c a b c a b c") == pytest.approx(4 / 7)
+    assert paired.repeated_trigram_fraction("a b") == 0
 
 
 def test_invalid_layers_and_arguments():

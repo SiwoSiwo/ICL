@@ -348,6 +348,15 @@ The existing benchmark's selectors/evaluator are unchanged. See
 [method and usage details](docs/icv_augmentation.md) for contrast-vector
 definitions, `alpha=0` controls, provenance, and limitations.
 
+For generation stability with five frozen seeds, use
+`python -m experiments.run_icv_paired_generation --help`. It compares `alpha=0`
+and `0.01` over matched generation seeds with fixed per-slot prompts/RNG, no
+retry filling, mechanical summaries, and condition-blind human-review CSVs.
+See the [paired study instructions](docs/icv_augmentation.md#paired-generation-stability-alpha0-versus-001).
+The earlier all-layer `alpha=0.1` pilot produced repetitive output; it is not a
+validated generation setting. Neither successful completion nor fluent text
+establishes label correctness or downstream benefit.
+
 ## Additional datasets
 
 ### Smoke test across all datasets

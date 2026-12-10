@@ -162,8 +162,15 @@ def read_exclusions(path):
     return {text_key(text) for text in texts}
 
 
-def augment(model, tokenizer, task, examples, vectors, indices, args, out_dir, excluded):
-    """Generate balanced additions over represented labels; never invent gold labels."""
+def augment(
+    model, tokenizer, task, examples, vectors, indices, args, out_dir, excluded, *, trial_plan=None
+):
+    """Generate additions; optional fixed trials support prompt/RNG-matched alpha tests.
+
+    Without a plan, retry adaptively to fill label quotas (the original CLI).
+    With a plan, run every scheduled slot once, including failed slots; never
+    change future labels, reference rotation, or RNG seeds based on acceptance.
+    """
     labels = [label for label in task.label_names if any(ex["label"] == label for ex in examples)]
     requested = args.target_shots - len(examples)
     # Balance NEW examples over represented labels, not the combined pool.
@@ -178,16 +185,27 @@ def augment(model, tokenizer, task, examples, vectors, indices, args, out_dir, e
     error = None
     try:
         with (out_dir / "attempts.jsonl").open("w", encoding="utf-8") as trace:
-            while len(generated) < requested and attempts < max_attempts:
-                pending = [label for label in labels if accepted_counts[label] < targets[label]]
-                label = pending[attempts % len(pending)]
+            while (
+                attempts < len(trial_plan)
+                if trial_plan is not None
+                else len(generated) < requested and attempts < max_attempts
+            ):
+                trial = trial_plan[attempts] if trial_plan is not None else None
+                if trial is not None:
+                    label = trial["label"]
+                    reference_attempt = trial["reference_attempt"]
+                    set_seed(trial["sampling_seed"])
+                else:
+                    pending = [label for label in labels if accepted_counts[label] < targets[label]]
+                    label = pending[attempts % len(pending)]
+                    reference_attempt = attempts_per_label[label]
                 prompt = build_generation_prompt(
                     task,
                     label,
                     examples,
                     tokenizer,
                     context_per_label=args.context_per_label,
-                    attempt=attempts_per_label[label],
+                    attempt=reference_attempt,
                     chat=not args.plain_prompts,
                 )
                 vector = vectors["global" if args.vector_scope == "global" else label]
@@ -221,6 +239,8 @@ def augment(model, tokenizer, task, examples, vectors, indices, args, out_dir, e
                     "accepted": reason is None,
                     "rejection_reason": reason,
                 }
+                if trial is not None:
+                    record.update(trial)
                 trace.write(json.dumps(record, ensure_ascii=False) + "\n")
                 trace.flush()
                 if reason:
@@ -264,6 +284,13 @@ def augment(model, tokenizer, task, examples, vectors, indices, args, out_dir, e
             "complete": len(combined) == args.target_shots and error is None,
             "error": error,
             "attempts": attempts,
+            "generation_protocol": (
+                "fixed_paired_trials" if trial_plan is not None else "adaptive_fill"
+            ),
+            "planned_attempts": len(trial_plan) if trial_plan is not None else None,
+            "budget_complete": (
+                attempts == len(trial_plan) and error is None if trial_plan is not None else None
+            ),
             "rejections": dict(rejected),
             "generated_label_targets": dict(targets),
             "generated_label_counts": dict(accepted_counts),
@@ -278,6 +305,42 @@ def augment(model, tokenizer, task, examples, vectors, indices, args, out_dir, e
             encoding="utf-8",
         )
     return metadata
+
+
+def load_causal_model(args):
+    """Shared single-device loader for the original CLI and paired generation."""
+    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    model_name = (
+        str(Path(args.model).expanduser().resolve())
+        if Path(args.model).expanduser().is_dir()
+        else args.model
+    )
+    local = Path(model_name).is_dir()
+    if not local and (
+        Path(model_name).is_absolute() or args.model.startswith(("./", "../", "~", ".\\", "..\\"))
+    ):
+        raise FileNotFoundError(f"Causal model directory does not exist: {model_name}")
+    log.info("loading %s (dtype=%s, device=%s)", model_name, args.torch_dtype, device)
+    tokenizer = AutoTokenizer.from_pretrained(model_name, local_files_only=local)
+    if not args.plain_prompts and not getattr(tokenizer, "chat_template", None):
+        raise ValueError("Tokenizer has no chat template; explicitly use --plain-prompts")
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    model = AutoModelForCausalLM.from_pretrained(
+        model_name, torch_dtype=getattr(torch, args.torch_dtype), local_files_only=local
+    ).to(device)
+    model.eval()
+    _, layers = decoder_parts(model)
+    indices = layer_indices(args.layers, len(layers))
+    context_limit = getattr(model.config, "max_position_embeddings", None)
+    if context_limit and (
+        args.max_extraction_tokens > context_limit
+        or args.max_input_tokens + args.max_new_tokens > context_limit
+    ):
+        raise ValueError(
+            "Configured extraction/generation token budgets exceed model context length"
+        )
+    return model, tokenizer, indices, model_name
 
 
 def main(argv=None):
@@ -332,44 +395,14 @@ def main(argv=None):
     out_dir.mkdir(parents=True, exist_ok=True)
     set_seed(args.seed)
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
-    model_name = (
-        str(Path(args.model).expanduser().resolve())
-        if Path(args.model).expanduser().is_dir()
-        else args.model
-    )
-    local = Path(model_name).is_dir()
-    if not local and (
-        Path(model_name).is_absolute() or args.model.startswith(("./", "../", "~", ".\\", "..\\"))
-    ):
-        raise FileNotFoundError(f"Causal model directory does not exist: {model_name}")
     # Catch the previously problematic embedding load before allocating 8B weights.
     embedder = (
         MiniLMEmbedder(args.embedding_model, device=args.embedding_device)
         if query is not None
         else None
     )
-    log.info("loading %s (dtype=%s, device=%s)", model_name, args.torch_dtype, device)
-    tokenizer = AutoTokenizer.from_pretrained(model_name, local_files_only=local)
-    if not args.plain_prompts and not getattr(tokenizer, "chat_template", None):
-        raise ValueError("Tokenizer has no chat template; explicitly use --plain-prompts")
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    model = AutoModelForCausalLM.from_pretrained(
-        model_name,
-        torch_dtype=getattr(torch, args.torch_dtype),
-        local_files_only=local,
-    ).to(device)
-    model.eval()
-    _, layers = decoder_parts(model)
-    indices = layer_indices(args.layers, len(layers))
+    model, tokenizer, indices, model_name = load_causal_model(args)
     context_limit = getattr(model.config, "max_position_embeddings", None)
-    if context_limit and (
-        args.max_extraction_tokens > context_limit
-        or args.max_input_tokens + args.max_new_tokens > context_limit
-    ):
-        raise ValueError(
-            "Configured extraction/generation token budgets exceed model context length"
-        )
     if context_limit and not args.seed_examples and args.cone_max_length > context_limit:
         raise ValueError("cone-max-length exceeds model context length")
     if query is not None:

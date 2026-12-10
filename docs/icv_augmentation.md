@@ -195,6 +195,97 @@ zero-based indices. Only explicit Llama-like HF architectures with
 `--alpha 0` bypasses intervention exactly and is the key generation baseline.
 Extraction still runs so extraction setup and artifacts remain comparable.
 
+## Paired generation stability: alpha=0 versus 0.01
+
+Entry point: `experiments/run_icv_paired_generation.py`. This freezes **exactly
+five already selected seeds**, loads Llama once, extracts the vector once, and
+runs both alphas over generation seeds 42–46. It needs neither MiniLM nor a new
+training-pool selection. No new runtime dependency is required.
+
+Observed on one real 8B pilot: all-layer `alpha=0.1` caused severe repetitive
+output; `0` and `0.01` produced fluent short outputs. This is not evidence that
+0.01 improves label fidelity or downstream classification. The original CLI's
+0.1 default is unchanged and should not be interpreted as a validated setting.
+
+After syncing the new code to AutoDL, run this single-line command from the
+project root, using the **original** selected seed file (not combined.json):
+
+```bash
+python -m experiments.run_icv_paired_generation --dataset sst5 --seed-examples "results/icv/sst5_check_20261210_181732/selected_seeds.json" --generation-seeds 42 43 44 45 46 --alphas 0 0.01 --target-shots 10 --torch-dtype bfloat16 --device cuda --output-dir "results/icv/sst5_paired_$(date +%Y%m%d_%H%M%S)"
+```
+
+For only three generation seeds, use `--generation-seeds 42 43 44`. Use
+`--model /path/to/llama` if your checkpoint is in an independent local directory.
+Do not reinstall the working AutoDL environment.
+
+### Pairing protocol
+
+- Each condition proposes five new texts: 5 generation seeds × 2 alphas × 5
+  slots = **50 candidate texts**, plus the same five originals in each pool.
+- The labels cycle deterministically over represented classes. For this seed
+  pool: neutral, positive, very positive, neutral, positive. Both alphas share
+  the same per-slot prompt, reference rotation, and sampling seed.
+- A per-slot seed is derived from generation-seed and slot by a recorded SHA256
+  mapping. Resetting RNG at each slot prevents different output lengths from
+  shifting later random streams. It does **not** guarantee cross-device or
+  cross-version bitwise reproducibility.
+- There are **no replacement attempts** after rejection. A failed slot stays
+  failed, so both conditions get the same attempt budget. This differs from
+  the original CLI's adaptive fill-to-count protocol and RNG schedule; do not
+  expect the new seed-42 outputs to reproduce the earlier pilot verbatim.
+- `target-shots=10` means five seeds plus five proposed slots, not a guarantee
+  of ten accepted examples. Each condition retains `combined.complete=false`
+  if any of its proposed texts fail. Root `manifest.execution_complete=true`
+  means the planned study finished; `all_pools_complete` separately records
+  whether all pools reached ten accepted examples. Exit code 2 indicates at
+  least one incomplete pool, not necessarily a crashed study.
+- Exact duplicate rejection is within each condition against seeds, earlier
+  accepted texts, and exclusions. The same output across conditions is allowed.
+  The original query is automatically excluded if present as `query` in the
+  selected-seeds snapshot. Otherwise provide all held-out queries through
+  `--exclude-texts`; the script cannot infer omitted provenance.
+
+### Outputs and review
+
+At the root of the new output directory:
+
+- `manifest.json`: configuration, trial plans, execution/error status.
+- `selected_seeds.json`, `vectors.pt`, `extraction_pairs.json`: shared frozen inputs.
+- `summary.csv`: one row per generation seed/alpha, including acceptance,
+  truncation, duplicate/exclusion and empty counts/rates.
+- `aggregate.csv`: rate means and sample standard deviations over generation
+  seeds. `paired_deltas.csv`: intervention minus alpha=0 for each generation seed.
+- `report.md`: mechanical summary and annotation instructions.
+- `review_blind.csv`: all attempts, **including rejected texts**, in shuffled
+  order without alpha/seed. `review_key.csv`: hidden mapping back to conditions.
+- `seed_*_condition_*`: each condition's attempt trace and generated/combined
+  outputs. Condition indices follow the alpha order in the command.
+
+Wait for `execution_complete=true` before filling the review CSV: incremental
+exports during the run may reorder review IDs. Give only `review_blind.csv` to
+reviewers; keep `review_key.csv` hidden until annotation finishes. Suggested fields:
+
+| Field | Values |
+|---|---|
+| `fluency_0_1_2` | 0=broken/repetitive, 1=noticeably awkward, 2=fluent |
+| `on_task_0_1` | 0=not a suitable task input, 1=suitable |
+| `label_matches_0_1_u` | 0=mismatch, 1=matches requested label, u=uncertain |
+| `inferred_label` | Most plausible SST-5 label, if assessable |
+| `notes` | Intensity ambiguity, copying, near-duplicate text, etc. |
+
+The requested label is visible, so this is condition-blind label checking,
+not an independent label-blind gold annotation. If practical, have another
+reviewer assign sentiment labels without seeing the requested label.
+The repeated-trigram fraction is only a descriptive repetition proxy; it is
+not a fluency score or near-duplicate detector. Exact-copy filters also do not
+establish label correctness. Report label uncertainty separately rather than
+counting it as correct. Do not score only accepted survivors.
+
+This is an exploratory study of generation randomness for **one query-specific
+seed pool**, not generalization across queries or seed pools. Seed 42 was
+already used in debugging. Five seeds × five texts is small: do not infer a
+significant task-level benefit or claim downstream accuracy gains from this test.
+
 ## Commands on AutoDL
 
 This method uses the causal LM for extraction, CoNE, and generation. Automatic
