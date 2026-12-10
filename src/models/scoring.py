@@ -22,6 +22,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
@@ -142,18 +143,23 @@ class LMScorer:
         attention = attention.to(self.device)
         labels = labels.to(self.device)
 
-        logits = self.model(input_ids=input_ids, attention_mask=attention).logits
-        # Predict token t from position t-1.
-        shift_logits = logits[:, :-1, :].float()
-        shift_labels = labels[:, 1:]
-        log_probs = torch.log_softmax(shift_logits, dim=-1)
-        mask = shift_labels != -100
-        gathered = log_probs.gather(-1, shift_labels.clamp(min=0).unsqueeze(-1)).squeeze(-1)
-        token_ll = (gathered * mask).sum(dim=1)
+        logits = self.model(input_ids=input_ids, attention_mask=attention, use_cache=False).logits
+        # Only continuation positions contribute. Score them in small chunks:
+        # Llama's 128K vocabulary makes full-sequence float32 log_softmax copies
+        # expensive even when the context itself is short. No KV cache is needed.
+        token_nll = torch.zeros(len(examples), device=self.device)
+        scored_tokens = 0
+        for row in range(len(examples)):
+            positions = (labels[row, 1:] != -100).nonzero(as_tuple=True)[0]
+            scored_tokens += positions.numel()
+            for chunk in positions.split(64):
+                token_nll[row] += F.cross_entropy(
+                    logits[row, chunk, :].float(), labels[row, chunk + 1], reduction="sum"
+                )
 
         self.num_forward_passes += 1
-        self.num_scored_tokens += int(mask.sum().item())
-        return (-token_ll).cpu().numpy().astype(np.float64)
+        self.num_scored_tokens += scored_tokens
+        return token_nll.cpu().numpy().astype(np.float64)
 
     def conditional_nll(self, contexts: Sequence[str], continuations: Sequence[str]) -> np.ndarray:
         """

@@ -332,6 +332,22 @@ Kamisetty Yamini Preethi · Jonathan Tong · Satvik Praveen · Vinay Chandra Ban
 Released under the [MIT License](LICENSE).
 
 
+## ICV-guided demonstration generation (experimental)
+
+Select five query-specific seeds with TopK+CoNE, generate candidate demos using
+ICV-inspired activation steering, then merge them to a target shot count:
+
+```bash
+python -m experiments.run_icv_augmentation --dataset sst5 --selection-query-file examples/icv/query_sst5.txt --embedding-model ./minilm-local --target-shots 10 --alpha 0.1 --output-dir results/icv/sst5_topk_cone_smoke
+```
+
+The default candidate source is the training pool; use `--candidate-examples`
+for a local JSON pool or `--seed-examples` to bypass selection. Generated labels
+are requested but **unverified**; five seeds need not cover all task labels.
+The existing benchmark's selectors/evaluator are unchanged. See
+[method and usage details](docs/icv_augmentation.md) for contrast-vector
+definitions, `alpha=0` controls, provenance, and limitations.
+
 ## Additional datasets
 
 ### Smoke test across all datasets

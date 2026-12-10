@@ -1,0 +1,10 @@
+{
+  "selection_method": "handwritten_format_example_only_not_measured_effective",
+  "examples": [
+    {"id": "smoke-0", "text": "An unbearable mess with terrible acting and nothing worth watching.", "label": "very negative"},
+    {"id": "smoke-1", "text": "The film has a few decent moments, but overall it is disappointing.", "label": "negative"},
+    {"id": "smoke-2", "text": "The documentary describes the construction of a bridge over three years.", "label": "neutral"},
+    {"id": "smoke-3", "text": "An enjoyable film with good performances, despite a predictable ending.", "label": "positive"},
+    {"id": "smoke-4", "text": "A breathtaking masterpiece, brilliantly acted and unforgettable.", "label": "very positive"}
+  ]
+}

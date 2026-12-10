@@ -84,6 +84,45 @@ def test_left_truncation_keeps_continuation(tiny_scorer):
         tiny_scorer.conditional_nll(["a", "b"], ["c"])
 
 
+def test_scoring_disables_cache_and_chunks_only_continuation(monkeypatch):
+    from transformers import GPT2Config, GPT2LMHeadModel
+
+    model = GPT2LMHeadModel(
+        GPT2Config(
+            vocab_size=97,
+            n_positions=128,
+            n_embd=16,
+            n_layer=1,
+            n_head=2,
+        )
+    ).eval()
+    scorer = LMScorer(model, _WhitespaceTokenizer(), device="cpu", max_length=128, batch_size=1)
+    context, continuation = " ".join(["context"] * 20), " ".join(["target"] * 80)
+    forward = model.forward
+    cross_entropy = torch.nn.functional.cross_entropy
+    chunk_sizes = []
+
+    def checked_forward(*args, **kwargs):
+        assert kwargs["use_cache"] is False
+        return forward(*args, **kwargs)
+
+    def checked_loss(logits, targets, **kwargs):
+        chunk_sizes.append(logits.shape[0])
+        assert logits.shape[0] <= 64
+        return cross_entropy(logits, targets, **kwargs)
+
+    monkeypatch.setattr(model, "forward", checked_forward)
+    monkeypatch.setattr(torch.nn.functional, "cross_entropy", checked_loss)
+    nll = scorer.conditional_nll([context], [continuation])[0]
+    assert chunk_sizes == [64, 16]
+    assert scorer.num_scored_tokens == 80
+    ids = scorer.tokenizer(context)["input_ids"] + scorer.tokenizer(continuation)["input_ids"]
+    with torch.no_grad():
+        logits = forward(input_ids=torch.tensor([ids]), use_cache=False).logits[0]
+    expected = cross_entropy(logits[19:99].float(), torch.tensor(ids[20:]), reduction="sum")
+    assert nll == pytest.approx(expected.item(), abs=1e-4)
+
+
 def test_counters(tiny_scorer):
     tiny_scorer.reset_counters()
     tiny_scorer.conditional_nll(["a"] * 7, ["b c"] * 7)

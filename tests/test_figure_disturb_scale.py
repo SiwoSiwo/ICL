@@ -13,6 +13,7 @@ from tokenizers.processors import TemplateProcessing
 from transformers import BertConfig, BertModel, PreTrainedTokenizerFast
 
 from experiments import run_figure_disturb_scale as scale
+from src.utils import minilm
 
 
 @pytest.fixture
@@ -66,7 +67,7 @@ def test_download_failure_is_not_replaced_by_random_vectors(monkeypatch, model_n
         assert kwargs["local_files_only"] is False
         raise OSError("download failed")
 
-    monkeypatch.setattr(scale.AutoTokenizer, "from_pretrained", fail_load)
+    monkeypatch.setattr(minilm.AutoTokenizer, "from_pretrained", fail_load)
     with pytest.raises(OSError, match="download failed"):
         scale.MiniLMEmbedder(model_name, device="cpu")
 
@@ -77,7 +78,7 @@ def test_missing_explicit_local_path_does_not_download(tmp_path, monkeypatch):
     def unexpected_download(*args, **kwargs):
         pytest.fail("Missing local paths must not be downloaded as model IDs")
 
-    monkeypatch.setattr(scale.AutoTokenizer, "from_pretrained", unexpected_download)
+    monkeypatch.setattr(minilm.AutoTokenizer, "from_pretrained", unexpected_download)
     with pytest.raises(FileNotFoundError, match="directory does not exist"):
         scale.MiniLMEmbedder("./missing-local-model", device="cpu")
 
