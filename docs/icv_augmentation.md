@@ -286,6 +286,184 @@ seed pool**, not generalization across queries or seed pools. Seed 42 was
 already used in debugging. Five seeds × five texts is small: do not infer a
 significant task-level benefit or claim downstream accuracy gains from this test.
 
+## Restart correctly with a labeled training query (recommended pilot)
+
+The earlier `examples/icv/query_sst5.txt` query was handwritten for generation
+smoke testing, not a labeled SST-5 row. Training-sourced demonstrations have
+labels, but do not supply a gold label for that separate query. Keep the old
+results as generation-debugging evidence, not labeled classification evidence.
+
+Use `experiments/run_icv_labeled_query_pilot.py` to start a fresh study with a
+**dataset-labeled training query**, as distinct from the earlier hand-written
+query. One command runs all stages after the new code is synced to AutoDL:
+
+```bash
+python -m experiments.run_icv_labeled_query_pilot --dataset sst5 --query-seed 42 --candidate-limit 200 --retrieve-k 30 --seeds 42 123 456 789 2026 --target-shots 10 --embedding-model "./minilm-local" --device cuda --torch-dtype bfloat16 --output-dir "results/icv/sst5_labeled_$(date +%Y%m%d_%H%M%S)"
+```
+
+Protocol:
+
+1. Load the **full** task train split and sample **one query only once**, using
+   `--query-seed 42` (separate from construction seeds), without conditioning on
+   its label or scores. `--query-index N` optionally fixes an index into the
+   loader-returned pool, not necessarily a raw Hub row number. Save text, gold
+   label, split, index semantics and pool hash in `query.json`; put **text only**
+   in `query.txt`. This query and its gold label remain fixed throughout.
+2. Exclude **all normalized exact matches** of that query from the full training
+   candidate pool, deduplicate, and fail on conflicting labels.
+3. For **each** construction seed (defaults: **42, 123, 456, 789, 2026**), sample
+   up to 200 eligible candidates using a separate RNG stream. Save candidates
+   with their original `train_pool_index` in `seed_SEED/candidates.json`.
+   Run TopK+CoNE for that seed, selecting five demos and saving
+   `seed_SEED/selection/selected_seeds.json`. The selection CLI has target-shots=5,
+   so it generates no synthetic texts in this stage.
+4. For that same seed, extract from **its** selected five demos, then generate
+   paired alpha=0/0.01 pools under `seed_SEED/paired/`. Each augmented pool is
+   those same five originals followed by its own five generated demos. Within
+   the seed, both alphas share vectors, labels, references, prompts and per-slot
+   sampling seeds; only alpha changes. Do not use another seed's originals.
+5. Evaluate 0-shot **once**, and each of TopK+CoNE, alpha0 and alpha0.01 **once
+   per seed**: **1 + 3 x 5 = 16 evaluation rows**, not 20 or 100. Gold is passed
+   through `--query-example query.json` **only to evaluation**. Record predicted
+   label, gold label and `correct` (0/1) for every row. Summarize each demo method
+   over its five seeds: metric Mean ± sample Std, `n_correct` and
+   `accuracy=n_correct/5`. 0-shot has one hit/miss, with sample Std N/A.
+
+Outputs:
+
+```text
+query.json, query.txt        # one fixed query; only JSON contains gold
+study_manifest.json         # construction protocol, seeds, expected 16 rows
+pipeline.json               # commands, return codes and final execution status
+seed_42/                    # likewise seed_123, seed_456, seed_789, seed_2026
+  candidates.json
+  selection/selected_seeds.json
+  paired/                   # vectors, matched alpha pools, per-seed blind review
+ evaluation/                # report.md, per_seed.csv (16 rows), summary.csv, etc.
+```
+
+Different seeds may select overlapping or even identical demos; do not force
+artificial diversity. `--candidate-limit 0` uses all candidates and deterministic
+TopK+CoNE will generally not vary across seeds; generation can still vary. The
+pipeline warns when the full eligible pool is used. `--seed` remains an alias
+for `--query-seed`; `--generation-seeds` is an alias for `--seeds` in this runner,
+where a seed controls candidate construction **and** paired generation.
+
+Model stages run as sequential subprocesses, so weights from one stage are
+released before the next stage. Runtime dependencies and the 4090-oriented
+bf16/batch-size-1 scoring setup are unchanged. MiniLM uses CPU. A local Llama
+checkpoint can be provided with `--model /path/to/llama`.
+
+`pipeline.json` records stage commands, return codes, completion and errors.
+`study_manifest.construction_complete` means all per-seed selection/generation
+stages returned successfully, not that evaluation has finished.
+A nonzero stage stops the pipeline and preserves its partial outputs; there is
+no overwrite/resume. If generation returns 2 because a pool is incomplete,
+evaluation does not proceed silently on fewer demos. `--prepare-only` saves the
+query, candidates and planned commands without running any model stages.
+
+The gold label is **not** used to select demos, extract vectors, generate texts,
+or build the classification query prompt. The evaluation checks annotation
+text/dataset against the saved construction query before loading a model.
+Exclusion is conservative exact-text normalization, not semantic deduplication.
+
+This is still one training query excluded from its demonstrations, **not an
+independent held-out dataset test**. Repeating construction seeds measures
+candidate-selection/generation variability for this query, not variation over
+independent test queries. The correctness mean is its hit rate across five
+seed-specific pools; it can only be 0%, 20%, 40%, 60%, 80%, or 100%.
+Use validation/test queries for subsequent confirmation after choosing settings.
+Do not reuse old handwritten-query pools by merely replacing their query field.
+
+## Evaluate the paired pools on their construction query
+
+Entry point: `experiments/evaluate_icv_paired_pools.py`. This scores saved pools
+without generating new texts, reselecting seeds, shuffling demos, or applying
+activation intervention to classification. `--paired-dir` accepts the new
+multiseed pilot root or an older frozen-demo paired-generation directory.
+The new protocol compares:
+
+| Condition | Demos | Evaluation rows | Variation across seeds |
+|---|---:|---:|---|
+| `zero_shot` | 0 | 1 | None; fixed query |
+| `topk_cone` | 5 originals in selection order | 5 | Seed-specific candidate sampling/selection |
+| `alpha0` | That seed's 5 originals + 5 alpha=0 texts | 5 | Selection and generation |
+| `alpha001` | That seed's 5 originals + 5 alpha=0.01 texts | 5 | Selection and generation |
+
+Older studies still use their original shared five demos for all seeds: the
+evaluator does not retroactively turn them into seed-specific selections.
+
+Run from the AutoDL project root **after syncing the new evaluation code**:
+
+```bash
+python -m experiments.evaluate_icv_paired_pools --paired-dir "results/icv/sst5_paired_20261210_194249" --embedding-model "./minilm-local" --device cuda --torch-dtype bfloat16 --scoring-batch-size 1 --output-dir "results/icv/sst5_eval_$(date +%Y%m%d_%H%M%S)"
+```
+
+This uses the causal model ID in the generation manifest; an independent local
+checkpoint can be passed with `--model /path/to/llama`. MiniLM uses CPU by default.
+`--skip-similarity` avoids MiniLM and leaves similarity metrics missing.
+No datasets or external query labels are downloaded.
+
+The handwritten construction query has **no supplied gold label**:
+
+> The performances are convincing, although the story loses momentum near the end.
+
+By default, gold-dependent metrics are missing rather than guessed. Supply
+`--query-label "YOUR_INDEPENDENT_LABEL"` only after independently annotating it
+with a valid task label. Do not choose this label from the model's prediction.
+The supplied label is used only after scoring and never enters the query prompt.
+Alternatively, `--query-example query.json` accepts a saved object with
+`dataset`, `text`, `label`, and optional provenance. It verifies exact query text
+and dataset matching, preserves the annotation in the evaluation JSON, and
+cannot be combined with `--query-label`. The labeled-query pipeline uses this
+option automatically.
+For this one query, `correct_mean` is the hit rate across generated pools, **not
+an estimate of SST-5 dataset accuracy**. Zero label uncertainty is not assumed.
+
+Classification matches `run_figure_disturb_scale.py` by default: task instruction,
+blank-line-separated formatted demonstrations and query, **plain** prompting,
+and sum-token conditional log-likelihood of each label string. Optional
+`--use-chat-template` wraps this whole classification prompt in one user message;
+this is a different protocol and is recorded. Softmax is normalized only over
+candidate label strings, not calibrated semantic class probabilities.
+
+The script validates all pools as complete, original demos/order as equal
+**within each seed**, and paired generation prompts/RNG seeds as matched. For
+new multiseed studies it also checks the fixed query across every child study,
+selection source hashes, selected-demo membership in each saved candidate pool,
+candidate seed provenance, and absence of the query from candidates/demos. It fails instead of silently truncating a scoring prompt.
+Use `--max-length` to explicitly adjust the context budget (default 2048).
+
+Outputs in a new/empty directory:
+
+- `report.md`: **Mean ± sample Std (ddof=1)**, full label-probability table and
+  prediction counts. Metrics: correct, gold probability, true margin, entropy,
+  JS divergence vs 0-shot, average MiniLM similarity; also record prompt length,
+  demo count and maximum label probability in CSV.
+- `per_seed.csv`: **16 evaluation rows**: one seedless 0-shot row plus five
+  rows for each demo method. Includes gold/predicted labels and `correct` (0/1).
+- `summary.csv`: four conditions with metric means/stds, `n_evaluations`,
+  `n_correct`, `accuracy` and unique-prompt counts. A single observation's sample
+  Std is missing (N/A), not an invented zero.
+- `paired_deltas.csv`, `paired_summary.csv`: per-seed and Mean ± Std differences
+  for TopK+CoNE minus 0-shot, each augmented pool minus TopK+CoNE, and
+  alpha=0.01 minus alpha=0. These are **20 derived difference rows**, not 20
+  extra model evaluations; the same single 0-shot score is the reference for
+  all five TopK+CoNE-vs-0-shot differences.
+- `evaluation.json`: unrounded scores, probabilities, exact prompts and demos,
+  source artifact SHA256 hashes, configuration and completion/error status.
+
+Identical prompts are scored once and their cached score may be reused. New
+multiseed studies have **16 evaluation records**, at most 16 distinct prompts;
+older frozen-pool studies normally have 12 distinct prompts but still 16 records.
+0-shot occurs only once and has no sample Std. TopK+CoNE Std can be zero if its
+selected prompts coincide or its scores coincide across seeds, but it is no
+longer a fixed baseline by design in the new protocol. There is no stochastic
+label sampling at classification; variation is in demo construction. Five vs ten demos confounds example count/length and
+label frequencies. Only the two augmented conditions match nominal demo and
+label budgets. This is a descriptive pilot, not a significance/generalization
+study or independent confirmation after parameter tuning on this query.
+
 ## Commands on AutoDL
 
 This method uses the causal LM for extraction, CoNE, and generation. Automatic

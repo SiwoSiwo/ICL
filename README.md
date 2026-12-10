@@ -357,6 +357,27 @@ The earlier all-layer `alpha=0.1` pilot produced repetitive output; it is not a
 validated generation setting. Neither successful completion nor fluent text
 establishes label correctness or downstream benefit.
 
+For a labeled single-query pilot, use
+`python -m experiments.run_icv_labeled_query_pilot --help`. It samples one
+labeled **training** query, excludes all matching texts from the candidate
+pool, and keeps this query fixed throughout. Each of five seeds
+(42, 123, 456, 789, 2026) independently samples candidates and selects five
+TopK+CoNE demos, then builds paired alpha0/alpha0.01 pools from those same
+five originals. Evaluate 0-shot once and each demo method once per seed:
+**16 evaluation rows**, per-row hit/miss, per-method Mean ± sample Std and
+accuracy over the five seeds (0-shot Std N/A). Gold is used only in final
+metrics. See the
+[labeled-query restart instructions](docs/icv_augmentation.md#restart-correctly-with-a-labeled-training-query-recommended-pilot).
+The earlier handwritten smoke query has no dataset-provided gold label.
+
+To classify the saved pools' construction query, use
+`python -m experiments.evaluate_icv_paired_pools --help`. It compares 0-shot,
+TopK+CoNE's original five demos, and both augmented pools, reporting Mean ±
+sample Std over seeds. It accepts new multiseed pilot roots and older
+frozen-pool studies; identical prompts share cached scores, and 0-shot is
+recorded only once. Missing query gold labels are never inferred. See the
+[single-query evaluation protocol](docs/icv_augmentation.md#evaluate-the-paired-pools-on-their-construction-query).
+
 ## Additional datasets
 
 ### Smoke test across all datasets
