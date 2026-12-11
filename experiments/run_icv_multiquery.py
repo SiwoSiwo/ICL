@@ -303,10 +303,10 @@ def mean_std(values):
     return statistics.mean(values), statistics.stdev(values) if len(values) > 1 else None
 
 
-def aggregate_rows(rows, seeds):
+def aggregate_rows(rows, seeds, *, conditions=evaluation.CONDITIONS):
     """Never treat 500 correlated predictions as 500 independent queries."""
     per_seed, summary = [], []
-    for condition in evaluation.CONDITIONS:
+    for condition in conditions:
         groups = [None] if condition == "zero_shot" else seeds
         records = []
         for seed in groups:
@@ -350,12 +350,13 @@ def aggregate_rows(rows, seeds):
     return per_seed, summary
 
 
-def aggregate_deltas(rows, seeds, labels):
+def aggregate_deltas(rows, seeds, labels, *, comparisons=None):
     differences = []
     for query_id in dict.fromkeys(row["query_id"] for row in rows):
         query_rows = [row for row in rows if row["query_id"] == query_id]
         differences += [
-            {"query_id": query_id, **row} for row in evaluation.paired_deltas(query_rows, labels)
+            {"query_id": query_id, **row}
+            for row in evaluation.paired_deltas(query_rows, labels, comparisons=comparisons)
         ]
     per_seed = []
     for seed in seeds:

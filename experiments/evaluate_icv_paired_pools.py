@@ -398,7 +398,7 @@ def summarize(rows, labels):
     return summary
 
 
-def paired_deltas(rows, labels):
+def paired_deltas(rows, labels, *, comparisons=None):
     metrics = [*NUMERIC_METRICS, *[f"p_{label}" for label in labels]]
     pairs = []
     baseline = next(row for row in rows if row["condition"] == "zero_shot")
@@ -408,10 +408,14 @@ def paired_deltas(rows, labels):
         group = {row["condition"]: row for row in rows if row["generation_seed"] == seed}
         group["zero_shot"] = baseline
         for treatment, reference in (
-            ("topk_cone", "zero_shot"),
-            ("alpha0", "topk_cone"),
-            ("alpha001", "topk_cone"),
-            ("alpha001", "alpha0"),
+            comparisons
+            if comparisons is not None
+            else (
+                ("topk_cone", "zero_shot"),
+                ("alpha0", "topk_cone"),
+                ("alpha001", "topk_cone"),
+                ("alpha001", "alpha0"),
+            )
         ):
             pairs.append(
                 {

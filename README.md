@@ -397,6 +397,13 @@ are never replaced; incomplete summaries are explicitly provisional, not the
 planned full-batch result. This remains train-pool evaluation, not held-out test
 accuracy. See [batch usage, resume and statistics](docs/icv_multiquery.md).
 
+To add real TopK+CoNE-10 and Random-10 controls to an existing frozen batch,
+use `python -m experiments.evaluate_icv_real_baselines --help`. It reuses the
+original query/candidate pools and completed zero-shot scores, recovers Top10
+from saved CoNE rankings, and reports all-query real baselines separately from
+matched six-method comparisons. It never regenerates synthetic examples.
+See [supplement usage and comparison denominators](docs/icv_multiquery.md#add-real-topkcone-10-and-random-10-controls).
+
 ## Additional datasets
 
 ### Smoke test across all datasets

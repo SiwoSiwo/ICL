@@ -172,4 +172,117 @@ accuracy. Preserve dataset gold even for semantically questionable examples,
 flag concerns separately, and use an independent validation/test set to confirm
 settings chosen here. The 5-shot vs 10-shot comparisons still confound demo
 count, token length and label budget; only the two alpha conditions match their
-nominal demo/label budgets. Extra controls remain separate future experiments.
+nominal demo/label budgets. The following supplement adds real-example controls.
+
+## Add real TopK+CoNE-10 and Random-10 controls
+
+Entry point: `python -m experiments.evaluate_icv_real_baselines`. It reads the
+**original batch root** (with `batch_manifest.json`, `checkpoints.json`, `inputs/`
+and per-query studies). A copied `aggregate.json` and `report.md` alone cannot
+recover query/candidate/demo identities or add a paired experiment.
+
+The supplement never changes the source or regenerates synthetic examples:
+
+- `topk_cone10`: the ten lowest-NLL candidates from the same similarity-retrieved
+  shortlist and the same per-query/per-seed candidate pool. Successful original
+  selections save the **whole** shortlist's NLLs, so its Top10 is recovered
+  exactly, with `(NLL, candidate position)` tie-breaking; its first five must
+  reproduce the old five demos. A missing/failed selection is recomputed from
+  the same frozen candidates, with the original model and CoNE settings.
+- `random10`: ten distinct candidates, sampled uniformly without replacement
+  from that same saved candidate pool (normally 200), in sampled order. No
+  label balancing. RNG: `numpy.default_rng([construction_seed, 2,
+  query_train_pool_index])`; it does not alter the candidate-sampling stream.
+- Both controls use ten **real training examples**, unchanged dataset labels,
+  the same batch-wide query exclusions, and the original classification scoring
+  configuration. No task-vector hooks or synthetic text are used.
+
+Stop the original batch writer before starting the supplement. Source config,
+query/candidate hashes, successful selection hashes and original evaluation
+provenance are checked before model loading. Checkpoint and source signatures
+are frozen in the supplementary manifest; do not update/retry the source while
+resuming this output. One shared Llama and CPU MiniLM serve all supplement
+queries. Completed original zero-shot scores are reused; incomplete source
+queries get a fresh zero-shot score under the same protocol.
+
+For the existing AutoDL batch, after synchronizing this code:
+
+```bash
+python -m experiments.evaluate_icv_real_baselines --source-dir "results/icv/sst5_100q_20261211_192251" --output-dir "results/icv/sst5_100q_real10_controls" --prepare-only
+```
+
+Then run, keeping the same output directory:
+
+```bash
+python -m experiments.evaluate_icv_real_baselines --source-dir "results/icv/sst5_100q_20261211_192251" --output-dir "results/icv/sst5_100q_real10_controls" --resume
+```
+
+The first command loads no models. For another source, use its actual directory;
+for another study, use a fresh output directory. The source must have
+`target_shots=10` and `retrieve_k>=10`. Model/embedding paths and scoring settings
+come from the source config. `--device` may change execution device; it is then
+frozen for supplement resume. Cross-hardware bitwise identity is not promised.
+After interruption use the same command with `--resume`; completed queries
+are hash-checked and skipped. A running query is recomputed as a whole, preserving
+its partial directory as `.incomplete_*`. Explicitly failed queries require
+`--resume --retry-failed`. Runtime/device errors stop the process; resume in a
+fresh process after resolving the device issue. A completed resume loads no
+models. Original four-method runners retain their protocol and output format.
+
+Outputs distinguish two denominators:
+
+- `real_only/`: zero-shot, TopK+CoNE-10 and Random-10 on all successfully completed
+  supplementary queries, including queries whose original synthetic generation
+  failed. A complete default supplement has 100 queries and 1100 evaluation
+  rows (100 zero-shot records, many reused, plus 1000 new real-demo records).
+- `matched_six/`: the original four conditions plus the two new controls,
+  restricted to exactly the same queries complete under **all six methods**.
+  With 98 original successes this is 98 queries and 2548 rows, still
+  **PROVISIONAL**, even if all 100 real-baseline queries finish. If every
+  original and supplemental query succeeds, it is 100 queries and 2600 rows.
+
+Each directory contains `per_query.csv`, `per_seed.csv`, `summary.csv`,
+`paired_deltas.csv`, `paired_per_seed.csv` and `paired_summary.csv`. Root
+`aggregate.json` / `report.md` explicitly distinguish `baseline_complete` from
+`six_method_complete`, and list matched/unmatched query IDs. Per-query
+`evaluation.json` saves demo identities, random order, recovered/recomputed
+ranking provenance, exact scoring prompts and label scores. The exit code is 0
+when real baselines finish for all queries (even if six-method results remain
+incomplete), or 2 if real baselines remain incomplete.
+
+Paired contrasts include alpha0/alpha001 minus each real 10-shot control,
+TopK+CoNE-10 minus TopK+CoNE-5, TopK+CoNE-10 minus Random-10, and alpha001 minus
+alpha0. Average within each seed first, then report mean and sample Std across
+seeds. Use `matched_six/` when comparing synthesis to real examples; do not
+compare a 100-query real-only accuracy to a 98-query synthetic accuracy.
+Equal shot counts do not match token lengths, label counts or compute budgets.
+
+## Research interpretation: discovering axes versus useful demo generation
+
+The current activation extraction is an ICV-inspired adaptation, not evidence
+that a direction isolates pure task information. [ICV (Liu et al., 2024)](https://arxiv.org/abs/2311.06668)
+uses demonstration-derived activation shifts for safety, style, role-playing
+and formatting. [Sampling Reveals Style (Mallavarapu and Gu, 2026)](https://arxiv.org/abs/2609.19150)
+samples completions of one prompt, pools their activations and uses PCA to
+identify prompt-conditional stylistic axes. Its discovery objective differs
+from generating demonstrations that improve classification. The current code
+does not implement that sampling-cloud procedure.
+
+A large principal component identifies variance, not necessarily label fidelity
+or downstream utility. With only five activation differences, centered PCA has
+rank at most four; mixing labels can entangle sentiment strength, wording,
+content and formatting. Our current source/target prompts also change several
+instruction properties together. Text changes under alpha are not causal proof
+of better demonstrations.
+
+A possible **future hypothesis**, not implemented or established here, is to
+extract label-discriminative, query-conditioned generation directions: compare
+correct-label and matched incorrect-label conditioning on the same real text,
+keep templates/positions controlled, aggregate by label, and weight by relevance
+to the unlabeled query. Training-demo labels may define these contrasts; query
+gold must remain excluded. Test label fidelity, novelty, relevance and downstream
+paired utility separately. Choose layers, strength and weighting on independent
+development data, then freeze them for a new evaluation. Retain an alpha0
+control, random directions with matched strength, and real 10-shot baselines.
+This is a research proposal, not a demonstrated novel method or a claim that
+label-contrast directions will necessarily transfer to generation.
