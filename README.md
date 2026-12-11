@@ -378,6 +378,25 @@ frozen-pool studies; identical prompts share cached scores, and 0-shot is
 recorded only once. Missing query gold labels are never inferred. See the
 [single-query evaluation protocol](docs/icv_augmentation.md#evaluate-the-paired-pools-on-their-construction-query).
 
+### 100-query paired ICV batch
+
+Use `python -m experiments.run_icv_multiquery --help` to freeze 100 distinct
+labeled training queries and run the five-seed protocol for each: **1600
+predictions** (100 zero-shot, 500 each for TopK+CoNE, alpha0 and alpha0.01).
+It excludes the entire query batch from all pools, reuses one Llama and CPU
+MiniLM, saves stage checkpoints, and verifies hashes on `--resume`.
+
+```bash
+python -m experiments.run_icv_multiquery --dataset sst5 --num-queries 100 --query-seed 42 --candidate-limit 200 --retrieve-k 30 --seeds 42 123 456 789 2026 --target-shots 10 --embedding-model "./minilm-local" --device cuda --torch-dtype bfloat16 --output-dir "results/icv/sst5_100q_$(date +%Y%m%d_%H%M%S)"
+```
+
+`aggregate/report.md` and `aggregate/summary.csv` average the 100 queries within
+each seed first, then report Mean ± sample Std across the five seed accuracies.
+Zero-shot has one accuracy over 100 queries and seed Std N/A. Failed queries
+are never replaced; incomplete summaries are explicitly provisional, not the
+planned full-batch result. This remains train-pool evaluation, not held-out test
+accuracy. See [batch usage, resume and statistics](docs/icv_multiquery.md).
+
 ## Additional datasets
 
 ### Smoke test across all datasets

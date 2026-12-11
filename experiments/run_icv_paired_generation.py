@@ -321,7 +321,7 @@ def export_reports(out_dir, summaries):
     (out_dir / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def main(argv=None):
+def main(argv=None, *, loaded=None):
     args = parse_args(argv)
     setup_logger("icl")
     try:
@@ -361,7 +361,7 @@ def main(argv=None):
     # Compute the vector once; generation seed never affects extraction or selection.
     initial = make_run_args(args, out_dir, 42, 0.0)
     set_seed(42)
-    model, tokenizer, indices, model_name = base.load_causal_model(initial)
+    model, tokenizer, indices, model_name = loaded or base.load_causal_model(initial)
     vectors, pairs = extract_vectors(
         model,
         tokenizer,

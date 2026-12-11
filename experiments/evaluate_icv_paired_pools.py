@@ -541,7 +541,7 @@ def report_text(summary, labels, query, query_label):
     return "\n".join(lines) + "\n"
 
 
-def main(argv=None):
+def main(argv=None, *, model=None, embedder=None):
     args = parse_args(argv)
     setup_logger("icl")
     try:
@@ -576,12 +576,11 @@ def main(argv=None):
     model_name = str(model_path.resolve()) if local else args.model
     set_seed(42)
     # Validate local embeddings first; keep MiniLM on CPU by default.
-    embedder = (
-        None
-        if args.skip_similarity
-        else MiniLMEmbedder(args.embedding_model, device=args.embedding_device)
-    )
-    model = HFCausalModel(
+    if args.skip_similarity:
+        embedder = None
+    elif embedder is None:
+        embedder = MiniLMEmbedder(args.embedding_model, device=args.embedding_device)
+    model = model or HFCausalModel(
         model_name=model_name,
         device=args.device,
         torch_dtype=args.torch_dtype,

@@ -343,7 +343,7 @@ def load_causal_model(args):
     return model, tokenizer, indices, model_name
 
 
-def main(argv=None):
+def main(argv=None, *, loaded=None, embedder=None):
     args = parse_args(argv)
     setup_logger("icl")
     try:
@@ -396,12 +396,9 @@ def main(argv=None):
     set_seed(args.seed)
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     # Catch the previously problematic embedding load before allocating 8B weights.
-    embedder = (
-        MiniLMEmbedder(args.embedding_model, device=args.embedding_device)
-        if query is not None
-        else None
-    )
-    model, tokenizer, indices, model_name = load_causal_model(args)
+    if query is not None and embedder is None:
+        embedder = MiniLMEmbedder(args.embedding_model, device=args.embedding_device)
+    model, tokenizer, indices, model_name = loaded or load_causal_model(args)
     context_limit = getattr(model.config, "max_position_embeddings", None)
     if context_limit and not args.seed_examples and args.cone_max_length > context_limit:
         raise ValueError("cone-max-length exceeds model context length")

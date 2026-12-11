@@ -29,7 +29,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 STUDY_METHOD = "icv_labeled_train_query_multiseed_v2"
 
 
-def parse_args(argv=None):
+def argument_parser():
+    """Shared model/protocol options for single-query and batch entry points."""
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--dataset", choices=["sst5", "banking77", "agnews"], default="sst5")
     p.add_argument("--output-dir", required=True, help="New/empty root; never resume or overwrite")
@@ -93,7 +94,15 @@ def parse_args(argv=None):
         action="store_true",
         help="Save fixed query, per-seed candidates and commands; no model loading",
     )
-    args = p.parse_args(argv)
+    return p
+
+
+def parse_args(argv=None):
+    p = argument_parser()
+    return validate_args(p.parse_args(argv), p)
+
+
+def validate_args(args, p):
     if not 0 <= args.query_seed < 2**32:
         p.error("query-seed must be in [0, 2**32)")
     if args.query_index is not None and args.query_index < 0:

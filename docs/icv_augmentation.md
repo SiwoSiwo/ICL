@@ -27,6 +27,11 @@ This is an **ICV-inspired adaptation for example generation**, not an exact
 reproduction of ICV's style-transfer tasks, and not a claim that the extracted
 vector has been established to encode only task information.
 
+For **100 distinct labeled training queries**, shared-model execution, stage
+checkpoints and seed-level aggregate accuracy, use the separate
+[100-query batch entry point](icv_multiquery.md). Its default is 1600 prediction
+records; it excludes the whole query batch from all candidate/generated pools.
+
 ## Automatic seed selection: TopK + CoNE
 
 TopK+CoNE is query-specific, not a global ranking of training examples. Supply
